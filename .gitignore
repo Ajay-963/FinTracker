@@ -1,0 +1,33 @@
+# Environment files and local secrets
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# Dependencies and build output
+**/node_modules/
+**/dist/
+**/dist-ssr/
+**/build/
+.vercel/
+
+# Python environments and generated files
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local-only files
+*.local
+*.log
+.DS_Store
+.idea/
+**/.vscode/*
+!**/.vscode/extensions.json
+
+# Local helper notes
+/client/src/components/git.txt
