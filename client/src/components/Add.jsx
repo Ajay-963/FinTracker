@@ -75,6 +75,7 @@ function AddTransaction() {
                 <input 
                     type="number" 
                     min="0" 
+                    step="0.01"
                     placeholder="Amount" 
                     value={transaction.amount} 
                     onChange={(e) => setTransaction({ ...transaction, amount: e.target.value })} 
