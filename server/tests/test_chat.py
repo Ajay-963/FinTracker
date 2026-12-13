@@ -120,10 +120,34 @@ class ChatEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(self.cursor.queries), 2)
+        current_date = fintracker_app.datetime.date.today()
+        for query, params in self.cursor.queries:
+            normalized_query = query.lower()
+            self.assertIn('extract(month from', normalized_query)
+            self.assertIn('extract(year from', normalized_query)
+            self.assertEqual(query.count('%s'), 3)
+            self.assertNotIn(self.user_id, query)
+            self.assertEqual(params, (self.user_id, current_date.month, current_date.year))
         self.assertEqual(
             [params for _query, params in self.cursor.queries],
-            [(self.user_id,), (self.user_id,)],
+            [
+                (self.user_id, current_date.month, current_date.year),
+                (self.user_id, current_date.month, current_date.year),
+            ],
         )
+
+    def test_successful_chat_closes_cursor_and_connection(self):
+        with patch.object(
+            fintracker_app.gemini_client.models,
+            'generate_content',
+            return_value=Mock(text='Synthetic successful response.'),
+        ):
+            response = self._post()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {'reply': 'Synthetic successful response.'})
+        self.assertTrue(self.cursor.closed)
+        self.assertTrue(self.connection.closed)
 
     def test_production_rejects_missing_empty_and_whitespace_api_keys(self):
         with patch.object(fintracker_app, 'is_production', True):
@@ -288,6 +312,80 @@ class ChatEndpointTests(unittest.TestCase):
         self.assertNotIn('Unhandled application error.', logged)
         self.assertNotIn('Gemini request failed', logged)
         self.assertNotIn('synthetic cursor creation failure', logged)
+
+
+class AccountDeletionCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.client = fintracker_app.app.test_client()
+        self.user_id = 'synthetic-delete-user-73'
+        with fintracker_app.app.app_context():
+            self.token = fintracker_app.create_access_token(identity=self.user_id)
+        self.headers = {'Authorization': f'Bearer {self.token}'}
+
+    def test_delete_account_removes_owned_rows_in_order_and_commits(self):
+        cursor = Mock()
+        cursor.closed = False
+        connection = Mock()
+        connection.closed = False
+        connection.cursor.return_value = cursor
+
+        with patch.object(fintracker_app, 'db', return_value=connection):
+            response = self.client.delete('/delete-account', headers=self.headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [call.args for call in cursor.execute.call_args_list],
+            [
+                ('delete from transactions where user_id = %s', (self.user_id,)),
+                ('delete from accounts where user_id = %s', (self.user_id,)),
+                ('delete from users where user_id = %s', (self.user_id,)),
+            ],
+        )
+        connection.commit.assert_called_once_with()
+        connection.rollback.assert_not_called()
+        cursor.close.assert_called_once_with()
+        connection.close.assert_called_once_with()
+
+    def test_delete_account_rolls_back_query_failure_and_closes_resources(self):
+        cursor = Mock()
+        cursor.closed = False
+        cursor.execute.side_effect = RuntimeError('synthetic deletion failure')
+        connection = Mock()
+        connection.closed = False
+        connection.cursor.return_value = cursor
+
+        with patch.object(fintracker_app, 'db', return_value=connection), self.assertLogs(
+            fintracker_app.app.logger, level='ERROR'
+        ) as captured:
+            response = self.client.delete('/delete-account', headers=self.headers)
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.get_json(), {'message': 'Server error during deletion.'})
+        connection.rollback.assert_called_once_with()
+        connection.commit.assert_not_called()
+        cursor.close.assert_called_once_with()
+        connection.close.assert_called_once_with()
+        self.assertIn('Account deletion database operation failed.', '\n'.join(captured.output))
+        self.assertNotIn('synthetic deletion failure', '\n'.join(captured.output))
+
+    def test_delete_account_cursor_creation_failure_closes_connection_without_masking_error(self):
+        connection = Mock()
+        connection.closed = False
+        connection.cursor.side_effect = RuntimeError('synthetic cursor creation failure')
+
+        with patch.object(fintracker_app, 'db', return_value=connection), self.assertLogs(
+            fintracker_app.app.logger, level='ERROR'
+        ) as captured:
+            response = self.client.delete('/delete-account', headers=self.headers)
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.get_json(), {'message': 'Server error during deletion.'})
+        connection.rollback.assert_called_once_with()
+        connection.commit.assert_not_called()
+        connection.close.assert_called_once_with()
+        self.assertIn('Account deletion database operation failed.', '\n'.join(captured.output))
+        self.assertNotIn('Unhandled application error.', '\n'.join(captured.output))
+        self.assertNotIn('synthetic cursor creation failure', '\n'.join(captured.output))
 
 
 if __name__ == '__main__':

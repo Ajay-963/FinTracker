@@ -41,7 +41,7 @@ It goes beyond traditional finance apps by integrating **Machine Learning models
 
 ## 🤖 FinBot — AI Financial Assistant
 
-- Built using **Google Gemini API (gemini-2.5-flash)**  
+- Built using the **Google Gen AI SDK (`google-genai`) with `gemini-3.5-flash-lite`**
 - Uses **RAG (Retrieval-Augmented Generation)**  
 - Injects real-time SQL insights into prompts  
 

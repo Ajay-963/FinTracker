@@ -255,6 +255,7 @@ def delete_account():
     if not uid:
         return jsonify({'message': 'User ID is required.'}), 400
     conn = None
+    cur = None
     try:
         conn = db()
         cur = conn.cursor()
@@ -271,9 +272,12 @@ def delete_account():
         app.logger.error("Account deletion database operation failed.")
         return jsonify({'message': 'Server error during deletion.'}), 500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        try:
+            if cur is not None:
+                cur.close()
+        finally:
+            if conn is not None:
+                conn.close()
 #____________________________________________________________________________________________________________________#
 #accounts section
 
@@ -787,20 +791,27 @@ def chat():
     try:
         conn = db()
         cur = conn.cursor()
+        current_date = datetime.date.today()
+        current_month = current_date.month
+        current_year = current_date.year
         cur.execute("""
             select sum(amount) 
             from transactions 
-            where user_id=%s and extract(month from time_details)=extract(month from current_date)
-        """, (uid,))
+            where user_id=%s
+              and extract(month from time_details)=%s
+              and extract(year from time_details)=%s
+        """, (uid, current_month, current_year))
         total=cur.fetchone()[0] or 0
         cur.execute("""
             select c.name, sum(t.amount) from transactions t
             join categories c on t.category_id = c.category_id
-            where t.user_id = %s and extract(month from t.time_details) = extract(month from current_date)
+            where t.user_id = %s
+              and extract(month from t.time_details) = %s
+              and extract(year from t.time_details) = %s
             group by c.name 
             order by sum(t.amount) DESC 
             limit 3;
-        """, (uid,))
+        """, (uid, current_month, current_year))
         top_catg = cur.fetchall()
         cat_text = ", ".join([f"{r[0]} (₹{r[1]})" for r in top_catg]) if top_catg else "None yet"
 
