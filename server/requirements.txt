@@ -13,4 +13,4 @@ flask_jwt_extended==4.7.1
 pandas
 scikit-learn
 numpy
-google-generativeai
+google-genai==2.10.0

@@ -19,7 +19,8 @@ import datetime
 import calendar
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
-import google.generativeai as genai
+import re
+from google import genai
 
 app=Flask(__name__)
 app_env = os.getenv('APP_ENV', 'development').strip().lower()
@@ -37,10 +38,43 @@ if not jwt_secret_key:
 if is_production and len(jwt_secret_key.encode('utf-8')) < 32:
     raise RuntimeError('JWT_SECRET_KEY must be at least 32 bytes when APP_ENV=production.')
 
-gemini_api_key = os.getenv('GEMINI_API_KEY')
-if is_production and not gemini_api_key:
-    raise RuntimeError('GEMINI_API_KEY is required when APP_ENV=production.')
-genai.configure(api_key=gemini_api_key)
+def _load_gemini_api_key():
+    api_key = os.getenv('GEMINI_API_KEY')
+    api_key = api_key.strip() if api_key else None
+    if is_production and not api_key:
+        raise RuntimeError('GEMINI_API_KEY is required when APP_ENV=production.')
+    return api_key
+
+
+gemini_api_key = _load_gemini_api_key()
+gemini_client = genai.Client(api_key=gemini_api_key) if gemini_api_key else None
+GEMINI_CHAT_MODEL = 'gemini-3.5-flash-lite'
+MAX_CHAT_MESSAGE_LENGTH = 4000
+
+
+class GeminiResponseUnavailable(Exception):
+    """Raised when Gemini returns no usable text response."""
+
+
+def log_gemini_failure(exc):
+    exception_class = type(exc).__name__
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', exception_class):
+        exception_class = 'UnknownException'
+
+    provider_http_status = getattr(exc, 'code', None)
+    if type(provider_http_status) is not int or not 100 <= provider_http_status <= 599:
+        provider_http_status = None
+
+    provider_error_code = getattr(exc, 'status', None)
+    if not isinstance(provider_error_code, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', provider_error_code):
+        provider_error_code = None
+
+    app.logger.error(
+        'Gemini request failed endpoint=chat exception_class=%s provider_http_status=%s provider_error_code=%s',
+        exception_class,
+        provider_http_status if provider_http_status is not None else 'unavailable',
+        provider_error_code or 'unavailable',
+    )
 
 frontend_origin_setting = os.getenv('FRONTEND_ORIGIN', '').strip()
 if is_production and not frontend_origin_setting:
@@ -641,7 +675,6 @@ def predict():
             if top_cats:
                 cat_text = " Their top 2 heaviest expenses are " + " and ".join([f"{r[0]} (₹{r[1]})" for r in top_cats]) + "."
 
-            ai_model = genai.GenerativeModel('gemini-2.5-flash')
             prompt = f"""
             You are a helpful and direct financial advisor. 
             The user has spent ₹{totalamount} in {day} days.{cat_text} Their projected spend is ₹{predicted_total:.2f} for the month.
@@ -656,8 +689,7 @@ def predict():
             """
             
             # Uncomment below 2 lines when ready to use actual Gemini API(limited acces hi hai isiliye soch samajh ke use krna)
-            # ai_response = ai_model.generate_content(prompt)
-            # ai_insight = ai_response.text.strip()
+            # Gemini generation remains intentionally disabled for burn-rate insights.
             ai_insight = "Our AI Analyst is currently busy. Please check back later!"
             
         except Exception:
@@ -739,12 +771,19 @@ def get_anomalies():
 @jwt_required()
 def chat():
     uid = get_jwt_identity()
-    message = request.json.get('message')
-    
-    if not message:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'reply': 'A valid JSON object is required.'}), 400
+
+    message = data.get('message')
+    if not isinstance(message, str) or not message.strip():
         return jsonify({'reply': "Please ask a question!"}), 400
+    message = message.strip()
+    if len(message) > MAX_CHAT_MESSAGE_LENGTH:
+        return jsonify({'reply': f'Message must be no more than {MAX_CHAT_MESSAGE_LENGTH} characters.'}), 400
 
     conn = None
+    cur = None
     try:
         conn = db()
         cur = conn.cursor()
@@ -765,7 +804,6 @@ def chat():
         top_catg = cur.fetchall()
         cat_text = ", ".join([f"{r[0]} (₹{r[1]})" for r in top_catg]) if top_catg else "None yet"
 
-        ai_model = genai.GenerativeModel('gemini-2.5-flash')
         prompt = f"""
         You are 'FinBot', a helpful, highly intelligent financial assistant built into the FinTracker app.
         
@@ -782,10 +820,18 @@ def chat():
         - Maximum 2 or 3 short sentences.
         """
         try:
-            ai_response = ai_model.generate_content(prompt)
-            reply = ai_response.text.strip()
-        except Exception:
-            app.logger.error("FinBot response generation failed.")
+            if gemini_client is None:
+                raise GeminiResponseUnavailable()
+            ai_response = gemini_client.models.generate_content(
+                model=GEMINI_CHAT_MODEL,
+                contents=prompt,
+            )
+            response_text = getattr(ai_response, 'text', None)
+            if not isinstance(response_text, str) or not response_text.strip():
+                raise GeminiResponseUnavailable()
+            reply = response_text.strip()
+        except Exception as exc:
+            log_gemini_failure(exc)
             reply = "I'm analyzing a lot of data right now and my circuits are a bit busy! But looking at your profile, your total spend is ₹" + str(total) + "."
 
         return jsonify({'reply': reply}), 200
@@ -793,13 +839,15 @@ def chat():
         app.logger.error("FinBot database operation failed.")
         return jsonify({'reply': "Sorry, I am having trouble connecting to your bank vault right now!"}), 500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        try:
+            if cur is not None:
+                cur.close()
+        finally:
+            if conn is not None:
+                conn.close()
 
 
 
 if __name__=="__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0",port=port,debug=debug_enabled)
-
