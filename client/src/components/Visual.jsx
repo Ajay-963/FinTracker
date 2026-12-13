@@ -29,22 +29,37 @@ ChartJS.register(
 
 ChartJS.defaults.color = "#a0aabf"; 
 const month=new Date().toLocaleString('default',{month:'long'})
-function authfetch(url) {
+async function getAuthenticatedArray(url) {
     const token = localStorage.getItem("token");
-    return fetch(url, {
-        headers: { "Authorization": `Bearer ${token}` }
-    });
+    if (!token) {
+        window.location.href = "/login";
+        throw new Error("Please log in to continue.");
+    }
+    const response = await fetch(url, { headers: { "Authorization": `Bearer ${token}` } });
+    if (response.status === 401 || response.status === 422) {
+        localStorage.removeItem("token");
+        window.location.href = "/login";
+        throw new Error("Your session expired. Please log in again.");
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !Array.isArray(data)) {
+        throw new Error("Could not load financial data.");
+    }
+    return data;
 }
 
 function ExpenseLineChart() {
     let labels = [];
     const [dataind, setdataind] = useState([]);
+    const [error, setError] = useState("");
     
     useEffect(() => {
         async function getData() {
-            const response = await authfetch(`${API_URL}/summary`);
-            const data = await response.json();
-            setdataind(data);
+            try {
+                setdataind(await getAuthenticatedArray(`${API_URL}/summary`));
+            } catch {
+                setError("Monthly spending could not be loaded.");
+            }
         }
         getData();  
     }, []);
@@ -98,18 +113,21 @@ function ExpenseLineChart() {
         }
     }
     
-    return <Line data={graph} options={options} />
+    return error ? <p role="alert">{error}</p> : <Line data={graph} options={options} />
 } 
 
 function BarChart() {
     let labels = [];
     const [dataind, setdataind] = useState([]);
+    const [error, setError] = useState("");
     
     useEffect(() => {
         async function getData() {
-            const response = await authfetch(`${API_URL}/summary`);
-            const data = await response.json();
-            setdataind(data);
+            try {
+                setdataind(await getAuthenticatedArray(`${API_URL}/summary`));
+            } catch {
+                setError("Daily spending could not be loaded.");
+            }
         }
         getData();  
     }, []);
@@ -153,17 +171,20 @@ function BarChart() {
         }
     }
     
-    return <Bar data={barData} options={options} />
+    return error ? <p role="alert">{error}</p> : <Bar data={barData} options={options} />
 }
 
 function CategoryChart() {
     const [catData, setcatData] = useState([]);
+    const [error, setError] = useState("");
     
     useEffect(() => {
         async function getData() {
-            const response = await authfetch(`${API_URL}/categorywiseSpending`);
-            const data = await response.json();
-            setcatData(data);
+            try {
+                setcatData(await getAuthenticatedArray(`${API_URL}/categorywiseSpending`));
+            } catch {
+                setError("Category spending could not be loaded.");
+            }
         }
         getData();
     }, []);
@@ -203,10 +224,11 @@ function CategoryChart() {
         maintainAspectRatio: false, 
         plugins: {
             legend: { position: "bottom" },
-            title: { display: true, text: `Top 5 Categories(based on your spendings) (${month})`, color: "#ffffff", font: { size: 16 } }
+            title: { display: true, text: "Top 5 Categories (all-time spending)", color: "#ffffff", font: { size: 16 } }
         }
     }
     
+    if (error) return <p role="alert">{error}</p>;
     return (
         <div className="pie-wrapper">
             <Pie data={pieData} options={options} />

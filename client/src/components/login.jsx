@@ -18,16 +18,18 @@ function Login(){
                 },
                 body:JSON.stringify({email,password})
             });
-            const data=await response.json();
+            const data=await response.json().catch(() => null);
             if(!response.ok){
-                setmessage(data.message || "Login failed");
+                setmessage(typeof data?.message === "string" ? data.message : "Login failed");
                 return;
             }
-            setmessage(data.message);
-            if(data.access_token){
-                localStorage.setItem('token',data.access_token)
-                window.location.href = '/';
+            if(typeof data?.access_token !== "string" || !data.access_token){
+                setmessage("The server returned an invalid login response.");
+                return;
             }
+            setmessage(typeof data.message === "string" ? data.message : "Login successful.");
+            localStorage.setItem('token',data.access_token)
+            window.location.href = '/';
         }catch{
             setmessage("Network error");
         }
@@ -40,7 +42,7 @@ function Login(){
             <div className="auth-card">
                 <form onSubmit={handleLogin}>
                     <h2 style={{color:"white"}}>Login</h2>
-                    <input type="text" placeholder="Email" value={email} onChange={(e)=>setEmail(e.target.value)} required />
+                    <input type="email" placeholder="Email" value={email} onChange={(e)=>setEmail(e.target.value)} required />
                     <input type="password" placeholder="Password" value={password} onChange={(e)=>setPassword(e.target.value)} required />
                     <button type="submit" disabled={loading}>
                         {loading ? <div className="spinner"></div> : "Login"}

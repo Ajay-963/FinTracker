@@ -9,22 +9,35 @@ import Anomalies from "./Anomalies";
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Tooltip);
 const month=new Date().toLocaleString('default',{month:'long'})
-function authfetch(url) {
+async function getAuthenticatedArray(url) {
     const token = localStorage.getItem("token");
-    return fetch(url, {
-        headers: {
-            "Authorization": `Bearer ${token}`
-        }
-    });
+    if (!token) {
+        window.location.href = "/login";
+        throw new Error("Please log in to continue.");
+    }
+    const response = await fetch(url, { headers: { "Authorization": `Bearer ${token}` } });
+    if (response.status === 401 || response.status === 422) {
+        localStorage.removeItem("token");
+        window.location.href = "/login";
+        throw new Error("Your session expired. Please log in again.");
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !Array.isArray(data)) {
+        throw new Error("Could not load dashboard data.");
+    }
+    return data;
 }
 
 function SummaryCard() {
     const [sumData, setsumData] = useState([]);
+    const [error, setError] = useState("");
     useEffect(() => {
         async function getData() {
-            const response = await authfetch(`${API_URL}/summary`);
-            const data = await response.json();
-            setsumData(data);
+            try {
+                setsumData(await getAuthenticatedArray(`${API_URL}/summary`));
+            } catch {
+                setError("Monthly spending insights could not be loaded.");
+            }
         }
         getData();
     }, []);
@@ -43,7 +56,7 @@ function SummaryCard() {
     return (
         <div className="summaryCard">
             <h3>Monthly Spending Insights ({month}) 📊</h3>
-            <div className="grid">
+            {error ? <p role="alert">{error}</p> : <div className="grid">
                 <div className="box">
                     <p>Total Spent: Rs {sumExpenses.toFixed(2)}</p>
                 </div>
@@ -53,18 +66,21 @@ function SummaryCard() {
                 <div className="box">
                     <p>Highest Single Day Expenditure: Rs {highestSingleDayExpenditure.toFixed(2)}</p>
                 </div>
-            </div>
+            </div>}
         </div>
     )
 }
 
 function RecentTransactions() {
     const [transactions, settransactions] = useState([]);
+    const [error, setError] = useState("");
     useEffect(() => {
         async function getData() {
-            const response = await authfetch(`${API_URL}/gettransactions`);
-            const data = await response.json();
-            settransactions(data);
+            try {
+                settransactions(await getAuthenticatedArray(`${API_URL}/gettransactions`));
+            } catch {
+                setError("Recent transactions could not be loaded.");
+            }
         }
         getData();
     }, [])
@@ -72,6 +88,7 @@ function RecentTransactions() {
     return (
         <div className="recentTransactions">
             <h3>Recent Transactions</h3>
+            {error && <p role="alert">{error}</p>}
             <div className="t">
                 <table className='tabl'>
                     <thead>
@@ -98,11 +115,14 @@ function RecentTransactions() {
 
 function TopCategories() {
     const [catData, setcatData] = useState([]);
+    const [error, setError] = useState("");
     useEffect(() => {
         async function getData() {
-            const response = await authfetch(`${API_URL}/categorywiseSpending`);
-            const data = await response.json();
-            setcatData(data);
+            try {
+                setcatData(await getAuthenticatedArray(`${API_URL}/categorywiseSpending`));
+            } catch {
+                setError("Category spending could not be loaded.");
+            }
         }
         getData();
     }, []);
@@ -121,6 +141,7 @@ function TopCategories() {
     return (
         <div className="topCategories">
             <h3>Top Spending Categories</h3>
+            {error && <p role="alert">{error}</p>}
             <div style={{ height: "250px", width: "100%", marginTop: "10px" }}>
                 <Bar
                     data={{

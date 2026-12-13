@@ -4,6 +4,7 @@ import "../style/Add.css";
 
 function AddTransaction() {
     const [categories, setcategories] = useState([]);
+    const [categoryError, setCategoryError] = useState("");
 
     const getCurrentDateTime = () => {
         const now = new Date();
@@ -21,10 +22,14 @@ function AddTransaction() {
         async function getData() {
             try {
                 const response = await fetch(`${API_URL}/categories`);
-                const data = await response.json();
+                const data = await response.json().catch(() => null);
+                if (!response.ok || !Array.isArray(data)) {
+                    throw new Error("Could not load transaction categories.");
+                }
                 setcategories(data);
-            } catch (error) {
-                console.error("Error fetching categories:", error);
+                setCategoryError("");
+            } catch {
+                setCategoryError("Categories could not be loaded. Please refresh and try again.");
             }
         }
         getData();
@@ -48,7 +53,7 @@ function AddTransaction() {
                 })
             });
 
-            const data = await response.json();
+            const data = await response.json().catch(() => null);
             
             if (response.ok) {
                 alert("Transaction added successfully");
@@ -58,7 +63,12 @@ function AddTransaction() {
                     time_details: getCurrentDateTime() 
                 });
             } else {
-                alert(data.message || "Failed to add transaction");
+                if (response.status === 401 || response.status === 422) {
+                    localStorage.removeItem("token");
+                    window.location.href = "/login";
+                    return;
+                }
+                alert(data?.message || "Failed to add transaction");
             }
         } catch (error) {
             alert("Network error. Could not reach the server.");
@@ -94,6 +104,7 @@ function AddTransaction() {
                         </option>
                     ))}
                 </select>
+                {categoryError && <p role="alert">{categoryError}</p>}
 
                 <div style={{ position: "relative", width: "100%", display: "flex", alignItems: "center" }}>
                     <input 

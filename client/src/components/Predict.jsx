@@ -26,14 +26,20 @@ function Predict(){
                     headers: { "Authorization": `Bearer ${token}` }
                 });
                 if (!response.ok) {
-                    if (response.status === 401) {
+                    if (response.status === 401 || response.status === 422) {
                         localStorage.removeItem("token");
                         window.location.href = "/login";
                         return;
                     }
                     throw new Error("Failed to fetch ML prediction");
                 }
-                const result = await response.json(); 
+                const result = await response.json().catch(() => null);
+                if (!result || typeof result !== "object" ||
+                    typeof result.predicted_total !== "number" ||
+                    typeof result.current_spend !== "number" ||
+                    (result.predicted_total > 0 && !Array.isArray(result.chart_data))) {
+                    throw new Error("The server returned invalid prediction data.");
+                }
                 // sessionStorage.setItem("predictData", JSON.stringify(result));
                 setdata(result);
 

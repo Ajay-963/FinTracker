@@ -5,21 +5,34 @@ import "../style/Anomalies.css";
 function Anomalies() {
     const [anomalies, setAnomalies] = useState([]);
     const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
 
     useEffect(() => {
         async function fetchAnomalies() {
             const token = localStorage.getItem("token");
+            if (!token) {
+                window.location.href = "/login";
+                setLoading(false);
+                return;
+            }
             try {
                 const response = await fetch(`${API_URL}/predict/anomalies`, {
                     headers: { "Authorization": `Bearer ${token}` }
                 });
-                const data = await response.json();
-                
-                if (response.ok && data.anomalies) {
-                    setAnomalies(data.anomalies);
+                if (response.status === 401 || response.status === 422) {
+                    localStorage.removeItem("token");
+                    window.location.href = "/login";
+                    return;
                 }
-            } catch (error) {
-                console.error("Failed to fetch anomalies:", error);
+                const data = await response.json().catch(() => null);
+
+                if (response.ok && Array.isArray(data?.anomalies)) {
+                    setAnomalies(data.anomalies);
+                } else {
+                    setError("Anomaly information could not be loaded.");
+                }
+            } catch {
+                setError("Anomaly information could not be loaded.");
             } finally {
                 setLoading(false);
             }
@@ -29,7 +42,8 @@ function Anomalies() {
 
     if (loading) return null; 
 
-    if (anomalies.length === 0) return null; 
+    if (error) return <p role="alert">{error}</p>;
+    if (anomalies.length === 0) return null;
 
     return (
         <div className="anomalies-card">

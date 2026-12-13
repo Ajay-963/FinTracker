@@ -11,6 +11,7 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 MIGRATIONS = (
     ("001", "001_initial_schema.sql"),
     ("002", "002_seed_categories.sql"),
+    ("003", "003_chat_rate_limits.sql"),
 )
 
 

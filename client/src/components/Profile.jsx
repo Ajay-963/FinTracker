@@ -4,29 +4,46 @@ import { API_URL } from "../api.js";
 
 function UserDetails() {
     const [user, setUser] = useState({});
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
     useEffect(() => {
+        let active = true;
         async function getData() {
             const token = localStorage.getItem('token');
-            const response = await fetch(`${API_URL}/profile`, {
-                headers: {
-                    "Authorization": `Bearer ${token}`
-                }
-            });
-            if (!response.ok) {
-                localStorage.removeItem('token');
+            if (!token) {
                 window.location.href = '/login';
                 return;
             }
-            const data = await response.json();
-            setUser(data);
+            try {
+                const response = await fetch(`${API_URL}/profile`, {
+                    headers: { "Authorization": `Bearer ${token}` }
+                });
+                if (response.status === 401 || response.status === 422) {
+                    localStorage.removeItem('token');
+                    window.location.href = '/login';
+                    return;
+                }
+                const data = await response.json().catch(() => null);
+                if (!response.ok || typeof data?.username !== 'string' || typeof data?.email !== 'string') {
+                    throw new Error("Profile could not be loaded.");
+                }
+                if (active) setUser(data);
+            } catch {
+                if (active) setError("Profile could not be loaded. Please try again.");
+            } finally {
+                if (active) setLoading(false);
+            }
         }
         getData();
+        return () => { active = false; };
     }, []);
     return (
         <div className="userDetails">
+            {loading && <p>Loading profile…</p>}
+            {error && <p role="alert">{error}</p>}
             <img
                 className="pp"
-                src={user.username ? `https://ui-avatars.com/api/?name=${user.username}&background=6366F1&color=fff&size=128` : "https://ui-avatars.com/api/?name=User"}
+                src={user.username ? `https://ui-avatars.com/api/?name=${encodeURIComponent(user.username)}&background=6366F1&color=fff&size=128` : "https://ui-avatars.com/api/?name=User"}
                 alt="User Logo"
             />
             <p>Name: {user.username}</p>
@@ -60,14 +77,20 @@ function DeleteAccount() {
                 }
             });
 
+            if (response.status === 401 || response.status === 422) {
+                localStorage.removeItem("token");
+                window.location.href = '/login';
+                return;
+            }
+
             if (response.ok) {
                 localStorage.removeItem("token");
                 window.location.href = '/'; // Redirect to home/login after deletion
             } else {
                 alert("Failed to delete account. Please try again.");
             }
-        } catch (err) {
-            console.error("Error deleting account:", err);
+        } catch {
+            alert("Network error. Could not reach the server.");
         }
     };
 

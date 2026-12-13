@@ -1,5 +1,6 @@
 from flask import Flask, request, jsonify, g, has_request_context
 from flask_cors import CORS
+from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
 
@@ -14,15 +15,17 @@ load_dotenv()
 import pandas as pd
 from sklearn.linear_model import LinearRegression
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import r2_score
 import datetime
 import calendar
+import math
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 import re
 from google import genai
+from google.genai import types
 
 app=Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 64 * 1024
 app_env = os.getenv('APP_ENV', 'development').strip().lower()
 if app_env not in {'development', 'production'}:
     raise RuntimeError('APP_ENV must be either development or production.')
@@ -47,9 +50,20 @@ def _load_gemini_api_key():
 
 
 gemini_api_key = _load_gemini_api_key()
-gemini_client = genai.Client(api_key=gemini_api_key) if gemini_api_key else None
+GEMINI_REQUEST_TIMEOUT_MS = 8000
+gemini_client = (
+    genai.Client(
+        api_key=gemini_api_key,
+        http_options=types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS),
+    )
+    if gemini_api_key
+    else None
+)
 GEMINI_CHAT_MODEL = 'gemini-3.5-flash-lite'
 MAX_CHAT_MESSAGE_LENGTH = 4000
+MAX_CHAT_RESPONSE_LENGTH = 4000
+CHAT_RATE_LIMIT_REQUESTS = 10
+CHAT_RATE_LIMIT_WINDOW_SECONDS = 60
 
 
 class GeminiResponseUnavailable(Exception):
@@ -125,6 +139,40 @@ def close_db_resources(conn, cur=None):
             conn.close()
 
 
+def consume_chat_rate_limit(cur, user_id):
+    """Atomically consume one per-user fixed-window allowance in PostgreSQL."""
+    window = CHAT_RATE_LIMIT_WINDOW_SECONDS
+    cur.execute(
+        """
+        WITH request_clock AS MATERIALIZED (
+            SELECT clock_timestamp() AS now
+        )
+        INSERT INTO chat_rate_limits (user_id, window_started_at, request_count)
+        SELECT %s, request_clock.now, 1
+        FROM request_clock
+        WHERE TRUE
+        ON CONFLICT (user_id) DO UPDATE
+        SET window_started_at = CASE
+                WHEN chat_rate_limits.window_started_at <= (SELECT now FROM request_clock) - (%s * INTERVAL '1 second')
+                THEN (SELECT now FROM request_clock)
+                ELSE chat_rate_limits.window_started_at
+            END,
+            request_count = CASE
+                WHEN chat_rate_limits.window_started_at <= (SELECT now FROM request_clock) - (%s * INTERVAL '1 second')
+                THEN 1
+                ELSE LEAST(chat_rate_limits.request_count + 1, %s)
+            END
+        RETURNING request_count,
+                  window_started_at + (%s * INTERVAL '1 second')
+        """,
+        (user_id, window, window, CHAT_RATE_LIMIT_REQUESTS + 1, window),
+    )
+    row = cur.fetchone()
+    if not row or type(row[0]) is not int or not isinstance(row[1], datetime.datetime):
+        raise RuntimeError('Chat rate-limit state is unavailable.')
+    return row
+
+
 @app.teardown_request
 def close_request_database_connection(_error=None):
     """Final safety net for cursor creation/query failures on any route."""
@@ -143,20 +191,38 @@ def handle_unexpected_error(error):
     return jsonify({'message': 'Internal server error.'}), 500
 
 
+@app.errorhandler(RequestEntityTooLarge)
+def handle_oversized_request(_error):
+    message = 'Request body is too large.'
+    if request.path == '/chat':
+        return jsonify({'reply': message}), 413
+    return jsonify({'message': message}), 413
+
+
 #_____________________________________________________________________________________________________________________________________#
 #authentication section
 
 #register
 @app.route('/register', methods=['POST'])
 def register():
-    data=request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'message': 'A valid JSON object is required.'}), 400
+
     email = data.get('email')
-    username=data.get('username')
-    password=data.get('password')
-    
-    if(not email or not username or not password):
-        return jsonify({'message':'Fill the required fields'}),400
+    username = data.get('username')
+    password = data.get('password')
+    if not all(isinstance(value, str) for value in (email, username, password)):
+        return jsonify({'message': 'Email, username and password must be strings.'}), 400
+    email = email.strip()
+    username = username.strip()
+    if not email or not username or not password.strip():
+        return jsonify({'message': 'Fill the required fields'}), 400
+    if len(email) > 100 or len(username) > 50 or len(password) > 1024:
+        return jsonify({'message': 'One or more fields exceed the allowed length.'}), 400
+
     conn=None
+    cur=None
     try:
         conn=db()
         cur=conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
@@ -169,25 +235,41 @@ def register():
         conn.commit()
         cur.close()
         return jsonify({'message': 'User registered successfully!'}), 201
-    except Exception as e:
-        if conn: conn.rollback()
+    except psycopg2.errors.UniqueViolation as exc:
+        if conn:
+            conn.rollback()
+        constraint = getattr(getattr(exc, 'diag', None), 'constraint_name', None)
+        if constraint == 'users_email_key':
+            return jsonify({'message': 'User already exist'}), 400
+        app.logger.error('Registration database operation failed.')
+        return jsonify({'message':'Server error.Sorry for inconvenience caused!'}),500
+    except Exception:
+        if conn:
+            conn.rollback()
         app.logger.error("Registration database operation failed.")
         return jsonify({'message':'Server error.Sorry for inconvenience caused!'}),500
     finally:
-        if 'cur' in locals() and not cur.closed:cur.close()
-        if conn:conn.close()
+        close_db_resources(conn, cur)
 
 
 
 #login
 @app.route('/login', methods=['POST'])
 def login():
-    data=request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'message': 'A valid JSON object is required.'}), 400
     email = data.get('email')
-    password=data.get('password')
-    if(not email or not password):
+    password = data.get('password')
+    if not isinstance(email, str) or not isinstance(password, str):
+        return jsonify({'message': 'Email and password must be strings.'}), 400
+    email = email.strip()
+    if not email or not password.strip():
         return jsonify({'message':'Fill the required fields'}),400
+    if len(email) > 100 or len(password) > 1024:
+        return jsonify({'message': 'Email or password exceeds the allowed length.'}), 400
     conn=None
+    cur=None
     try:
         conn=db()
         cur=conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
@@ -202,8 +284,7 @@ def login():
         app.logger.error("Login database operation failed.")
         return jsonify({'message':'Server error.Sorry for inconvenience caused!'}),500
     finally:
-        if 'cur' in locals() and not cur.closed:cur.close()
-        if conn:conn.close()
+        close_db_resources(conn, cur)
         
 
 @app.route('/protected',methods=['GET'])
@@ -227,6 +308,7 @@ def profile():
     if not uid:
         return jsonify({'message': 'user_id is required.'}), 400
     conn=None
+    cur=None
     try:
         conn=db()
         cur=conn.cursor()
@@ -244,9 +326,7 @@ def profile():
         app.logger.error('Profile database operation failed.')
         return jsonify({'message':'Server error. Please try again.'}),500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        close_db_resources(conn, cur)
 
 @app.route('/delete-account', methods=['DELETE'])
 @jwt_required()
@@ -272,12 +352,7 @@ def delete_account():
         app.logger.error("Account deletion database operation failed.")
         return jsonify({'message': 'Server error during deletion.'}), 500
     finally:
-        try:
-            if cur is not None:
-                cur.close()
-        finally:
-            if conn is not None:
-                conn.close()
+        close_db_resources(conn, cur)
 #____________________________________________________________________________________________________________________#
 #accounts section
 
@@ -346,6 +421,7 @@ def get_account():
 @app.route('/categories',methods=['GET'])
 def get_cat():
     conn=None
+    cur=None
     try:
         conn=db()
         cur=conn.cursor()
@@ -362,9 +438,7 @@ def get_cat():
         app.logger.error('Categories database operation failed.')
         return jsonify({'message':'Server error. Please try again.'}),500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        close_db_resources(conn, cur)
 
 
 @app.route('/categorywiseSpending',methods=['GET'])
@@ -375,6 +449,7 @@ def get_categorywise():
     if not uid:
         return jsonify({'message': 'user_id is required.'}), 400
     conn=None
+    cur=None
     try:
         conn=db()
         cur=conn.cursor()
@@ -401,9 +476,7 @@ def get_categorywise():
         app.logger.error('Category spending database operation failed.')
         return jsonify({'message':'Server error. Please try again.'}),500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        close_db_resources(conn, cur)
 
 
 #________________________________________________________________________________________________________#
@@ -429,7 +502,7 @@ def add_transaction():
         category_id = int(cid)
     except (TypeError, ValueError):
         return jsonify({'message': 'category_id must be a valid category.'}), 400
-    if category_id <= 0 or (isinstance(cid, str) and not cid.strip().isdigit()):
+    if category_id <= 0 or category_id > 2147483647 or (isinstance(cid, str) and not cid.strip().isdigit()):
         return jsonify({'message': 'category_id must be a valid category.'}), 400
 
     if isinstance(kharcha, bool):
@@ -439,6 +512,11 @@ def add_transaction():
     except (InvalidOperation, TypeError, ValueError):
         return jsonify({'message': 'amount must be a valid non-negative number.'}), 400
     if not amount.is_finite() or amount < 0 or amount > Decimal('9999999999999.99'):
+        return jsonify({'message': 'amount must be a valid non-negative number.'}), 400
+    try:
+        if amount != amount.quantize(Decimal('0.01')):
+            return jsonify({'message': 'amount may have no more than two decimal places.'}), 400
+    except InvalidOperation:
         return jsonify({'message': 'amount must be a valid non-negative number.'}), 400
 
     time_details = data.get('time_details')
@@ -497,6 +575,7 @@ def get_transactions():
     if not uid:
         return jsonify({'message': 'user_id is required.'}), 400
     conn = None
+    cur = None
     try:
         conn = db()
         cur = conn.cursor()
@@ -521,9 +600,7 @@ def get_transactions():
         app.logger.error('Recent transaction query failed.')
         return jsonify({'message':'Server error. Please try again.'}),500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        close_db_resources(conn, cur)
 
 
 
@@ -539,6 +616,7 @@ def summary():
     if not uid:
         return jsonify({'message': 'user_id is required.'}), 400
     conn = None
+    cur = None
     try:
         conn = db()
         cur = conn.cursor()
@@ -564,9 +642,7 @@ def summary():
         app.logger.error('Monthly summary database operation failed.')
         return jsonify({'message':'Server error. Please try again.'}),500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        close_db_resources(conn, cur)
 
 
 #______________________________________________________________________________________________________________________________________#
@@ -582,6 +658,7 @@ def predict():
     current_month=today.month
     current_year=today.year
     conn=None
+    cur=None
     try:
         conn=db()
         cur=conn.cursor()
@@ -719,9 +796,7 @@ def predict():
         app.logger.error('Burn-rate prediction failed.')
         return jsonify({'message': 'Unable to generate prediction right now.'}), 500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        close_db_resources(conn, cur)
 
 
 @app.route('/predict/anomalies', methods=['GET'])
@@ -731,6 +806,7 @@ def get_anomalies():
     if not uid:
         return jsonify({'message': 'Please login to continue.'}), 400
     conn = None
+    cur = None
     try:
         conn = db()
         cur = conn.cursor()
@@ -770,9 +846,7 @@ def get_anomalies():
         app.logger.error('Anomaly detection failed.')
         return jsonify({'message': 'Unable to analyze transactions right now.'}), 500
     finally:
-        if conn:
-            cur.close()
-            conn.close()
+        close_db_resources(conn, cur)
 
 
 
@@ -796,6 +870,21 @@ def chat():
     try:
         conn = db()
         cur = conn.cursor()
+        rate_count, reset_at = consume_chat_rate_limit(cur, uid)
+        # Persist the atomic rate-limit update before any provider call.
+        conn.commit()
+        if rate_count > CHAT_RATE_LIMIT_REQUESTS:
+            if reset_at.tzinfo is None:
+                reset_at = reset_at.replace(tzinfo=datetime.timezone.utc)
+            retry_after = max(
+                1,
+                math.ceil((reset_at - datetime.datetime.now(datetime.timezone.utc)).total_seconds()),
+            )
+            response = jsonify({'reply': 'Too many chat requests. Please wait before trying again.'})
+            response.status_code = 429
+            response.headers['Retry-After'] = str(retry_after)
+            return response
+
         current_date = datetime.date.today()
         current_month = current_date.month
         current_year = current_date.year
@@ -819,6 +908,8 @@ def chat():
         """, (uid, current_month, current_year))
         top_catg = cur.fetchall()
         cat_text = ", ".join([f"{r[0]} (₹{r[1]})" for r in top_catg]) if top_catg else "None yet"
+        # Release the database transaction before waiting on the Gemini service.
+        conn.commit()
 
         prompt = f"""
         You are 'FinBot', a helpful, highly intelligent financial assistant built into the FinTracker app.
@@ -843,7 +934,11 @@ def chat():
                 contents=prompt,
             )
             response_text = getattr(ai_response, 'text', None)
-            if not isinstance(response_text, str) or not response_text.strip():
+            if (
+                not isinstance(response_text, str)
+                or not response_text.strip()
+                or len(response_text) > MAX_CHAT_RESPONSE_LENGTH
+            ):
                 raise GeminiResponseUnavailable()
             reply = response_text.strip()
         except Exception as exc:
@@ -855,12 +950,7 @@ def chat():
         app.logger.error("FinBot database operation failed.")
         return jsonify({'reply': "Sorry, I am having trouble connecting to your bank vault right now!"}), 500
     finally:
-        try:
-            if cur is not None:
-                cur.close()
-        finally:
-            if conn is not None:
-                conn.close()
+        close_db_resources(conn, cur)
 
 
 
