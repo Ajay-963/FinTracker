@@ -28,7 +28,7 @@ function Register(){
             if(data.access_token){
                 localStorage.setItem('token',data.access_token)
             }
-        }catch(error){
+        }catch{
             setmessage("Network error");
         } 
   }

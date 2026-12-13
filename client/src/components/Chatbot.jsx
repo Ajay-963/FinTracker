@@ -30,14 +30,17 @@ function Chatbot({open,toggle}){
                 body: JSON.stringify({ message: text })
             });
             const data =await response.json();
-        if(response.ok){
+        if(response.ok && typeof data?.reply === "string"){
             setmessage((prev) => [...prev, { sender: "bot", text: data.reply }]);
         } 
         else{
-            setmessage((prev) => [...prev, { sender:"bot", text: "Error: " + (data.message || "Could not connect.") }]);
+            const errorMessage = [data?.reply, data?.message].find(
+                (value) => typeof value === "string" && value.trim()
+            ) || "Could not connect.";
+            setmessage((prev) => [...prev, { sender:"bot", text: "Error: " + errorMessage }]);
         }
     }
-    catch(err){
+    catch{
         setmessage((prev) => [...prev, { sender: "bot", text: "Network error.?" }]);
     }
     finally {

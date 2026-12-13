@@ -28,7 +28,7 @@ function Login(){
                 localStorage.setItem('token',data.access_token)
                 window.location.href = '/';
             }
-        }catch(error){
+        }catch{
             setmessage("Network error");
         }
         finally{

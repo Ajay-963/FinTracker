@@ -1,7 +1,6 @@
 import os
 import importlib.util
-import sys
-import types
+import datetime
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -19,11 +18,8 @@ def load_test_app():
     spec = importlib.util.spec_from_file_location('fintracker_test_app', app_path)
     module = importlib.util.module_from_spec(spec)
     mock_client = Mock()
-    mock_google = types.ModuleType('google')
-    mock_google.genai = Mock()
-    mock_google.genai.Client.return_value = mock_client
-    with patch.dict(os.environ, test_environment), patch.dict(
-        sys.modules, {'google': mock_google}
+    with patch.dict(os.environ, test_environment), patch(
+        'google.genai.Client', return_value=mock_client
     ):
         spec.loader.exec_module(module)
     return module
@@ -386,6 +382,74 @@ class AccountDeletionCleanupTests(unittest.TestCase):
         self.assertIn('Account deletion database operation failed.', '\n'.join(captured.output))
         self.assertNotIn('Unhandled application error.', '\n'.join(captured.output))
         self.assertNotIn('synthetic cursor creation failure', '\n'.join(captured.output))
+
+
+class BurnRateYearFilteringTests(unittest.TestCase):
+    def test_burn_rate_queries_only_current_month_and_year_for_jwt_user(self):
+        class BurnRateCursor:
+            closed = False
+
+            def __init__(self):
+                self.queries = []
+                self.fetchall_count = 0
+
+            def execute(self, query, params=None):
+                self.queries.append((query, params))
+
+            def fetchall(self):
+                self.fetchall_count += 1
+                if self.fetchall_count == 1:
+                    return [(2, 10.0), (5, 20.0)]
+                return [('Food', 20.0), ('Transport', 10.0)]
+
+            def close(self):
+                self.closed = True
+
+        class BurnRateConnection:
+            closed = False
+
+            def __init__(self, cursor):
+                self._cursor = cursor
+
+            def cursor(self):
+                return self._cursor
+
+            def close(self):
+                self.closed = True
+
+        cursor = BurnRateCursor()
+        connection = BurnRateConnection(cursor)
+        client = fintracker_app.app.test_client()
+        user_id = 'synthetic-burn-rate-user-91'
+        with fintracker_app.app.app_context():
+            token = fintracker_app.create_access_token(identity=user_id)
+
+        fixed_date = datetime.date(2026, 12, 13)
+        mock_datetime = Mock()
+        mock_datetime.date.today.return_value = fixed_date
+        with patch.object(fintracker_app, 'db', return_value=connection), patch.object(
+            fintracker_app, 'datetime', mock_datetime
+        ):
+            response = client.get(
+                '/predict/burn-rate',
+                headers={'Authorization': f'Bearer {token}'},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(cursor.queries), 2)
+        for query, params in cursor.queries:
+            normalized_query = query.lower()
+            self.assertIn('extract(month from', normalized_query)
+            self.assertIn('extract(year from', normalized_query)
+            self.assertEqual(query.count('%s'), 3)
+            self.assertNotIn(user_id, query)
+            self.assertEqual(
+                params,
+                (user_id, fixed_date.month, fixed_date.year),
+            )
+        mock_datetime.date.today.assert_called_once_with()
+        self.assertTrue(cursor.closed)
+        self.assertTrue(connection.closed)
 
 
 if __name__ == '__main__':

@@ -578,6 +578,9 @@ def predict():
     uid=get_jwt_identity()
     if not uid:
         return jsonify({'message':'Please login to continue.'}),400
+    today=datetime.date.today()
+    current_month=today.month
+    current_year=today.year
     conn=None
     try:
         conn=db()
@@ -586,12 +589,13 @@ def predict():
         cur.execute("""
                 select extract(day from time_details) as day, amount
                 from transactions
-                where user_id=%s and extract(month from time_details)=extract(month from current_date)
+                where user_id=%s
+                  and extract(month from time_details)=%s
+                  and extract(year from time_details)=%s
                 order by day asc;
-                    """,(uid,))
+                    """,(uid,current_month,current_year))
         rows=cur.fetchall()
         
-        today=datetime.date.today()
         day=today.day
         days=calendar.monthrange(today.year,today.month)[1]
         
@@ -668,11 +672,12 @@ def predict():
                 from transactions t
                 join categories c on t.category_id = c.category_id
                 where t.user_id = %s 
-                and extract(month from t.time_details) = extract(month from current_date)
+                and extract(month from t.time_details) = %s
+                and extract(year from t.time_details) = %s
                 group by c.name
                 order by cat_total desc
                 limit 2;
-            """, (uid,))
+            """, (uid, current_month, current_year))
             top_cats = cur.fetchall()
             
             cat_text = ""
